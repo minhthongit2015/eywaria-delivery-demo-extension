@@ -1,0 +1,258 @@
+# Managed by Eywaria, which replaces this file when the app changes. Edits here are lost.
+#
+# Builds the files a person installs from one commit, and keeps them in a draft release. It runs only
+# when it is asked to, never on a push or a schedule, and only for the platforms asked for: a Windows
+# minute costs twice a Linux one, and a macOS minute ten times.
+#
+# The files carry the version of the release being built. App stores order by the build number.
+name: Eywaria build
+run-name: Eywaria build ${{ inputs.version }} (${{ inputs.deployment }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment:
+        description: "The deployment this run belongs to"
+        required: true
+        type: string
+      version:
+        description: "The version the files carry, like 1.4.0"
+        required: true
+        type: string
+      sha:
+        description: "The commit to build"
+        required: true
+        type: string
+      build_number:
+        description: "The build number app stores order by, higher every time"
+        required: true
+        type: string
+      platforms:
+        description: "What to build, separated by commas. Empty builds everything the app has"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  VERSION: ${{ inputs.version }}
+  BUILD_NUMBER: ${{ inputs.build_number }}
+
+jobs:
+  request:
+    name: Check the request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      platforms: ${{ steps.read.outputs.platforms }}
+      steam: ${{ steps.read.outputs.steam }}
+      android_signing: ${{ steps.read.outputs.android_signing }}
+    steps:
+      - id: read
+        name: Read what was asked for
+        env:
+          SHA: ${{ inputs.sha }}
+          ASKED: ${{ inputs.platforms }}
+          AVAILABLE: chrome
+          HAS_ANDROID_SIGNING: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_IOS_SIGNING: ${{ secrets.IOS_CERTIFICATE_BASE64 != '' && secrets.IOS_PROVISIONING_PROFILE_BASE64 != '' }}
+          HAS_CONTAINER_TOKEN: ${{ secrets.CONTAINER_READ_TOKEN != '' }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::The version has to look like 1.4.0."; exit 1; }
+          [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || { echo "::error::The build number has to be a whole number."; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-fA-F]{7,64}$ ]] || { echo "::error::The commit has to be a commit id."; exit 1; }
+          steam=false
+          wanted=
+          IFS=', ' read -ra asked <<< "$ASKED"
+          for each in "${asked[@]}"; do
+            if [ "$each" = steam ]; then steam=true; else wanted="$wanted $each"; fi
+          done
+          if [ -z "$wanted" ]; then wanted="${AVAILABLE//,/ }"; fi
+          platforms=,
+          for each in $wanted; do
+            if [[ ",$AVAILABLE," != *",$each,"* ]]; then
+              echo "::error::This app has no build for \"$each\". It has: $AVAILABLE."
+              exit 1
+            fi
+            platforms="$platforms$each,"
+          done
+          if [ "$platforms" = , ]; then
+            echo "::error::Nothing that was asked for can be built yet."
+            exit 1
+          fi
+          {
+            echo "platforms=$platforms"
+            echo "steam=$steam"
+            echo "android_signing=$HAS_ANDROID_SIGNING"
+          } >> "$GITHUB_OUTPUT"
+
+  extension:
+    name: Build the browser extension
+    needs: request
+    if: ${{ contains(needs.request.outputs.platforms, ',chrome,') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FILES: ${{ github.workspace }}/built-files
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      # The project states no Node version, so this is the one this system picked.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install
+        run: npm install
+      - name: Set the version
+        working-directory: .
+        run: node -e 'const fs = require("node:fs"); const pack = JSON.parse(fs.readFileSync("package.json", "utf8")); pack.version = process.env.VERSION; fs.writeFileSync("package.json", JSON.stringify(pack, null, 2));'
+      - name: Build
+        working-directory: .
+        run: npm run build
+      - name: Zip it
+        working-directory: .
+        run: |
+          for folder in dist build out; do
+            if [ -f "$folder/manifest.json" ]; then built="$folder"; break; fi
+          done
+          if [ -z "${built:-}" ]; then
+            echo "::error::No built extension was found: dist, build and out hold no manifest.json."
+            exit 1
+          fi
+          node -e 'const fs = require("node:fs"); const file = process.argv[1] + "/manifest.json"; const manifest = JSON.parse(fs.readFileSync(file, "utf8")); manifest.version = process.env.VERSION.split("-")[0]; fs.writeFileSync(file, JSON.stringify(manifest, null, 2));' "$built"
+          (cd "$built" && zip -qr "$OLDPWD/extension.zip" .)
+      - name: Package for Chrome
+        if: ${{ contains(needs.request.outputs.platforms, ',chrome,') }}
+        working-directory: .
+        run: |
+          take() {
+            if [ ! -f "$4" ]; then
+              echo "::error::The build left no $2 file for $1."
+              exit 1
+            fi
+            mkdir -p "$FILES/$1/$2"
+            cp "$4" "$FILES/$1/$2/$3"
+          }
+          take chrome chromium-extension-zip "eywaria-delivery-demo-extension-$VERSION-chrome.zip" extension.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: files-extension
+          path: built-files
+          if-no-files-found: error
+          # Only on its way to the last job, which keeps the files in a release.
+          retention-days: 1
+
+  publish:
+    name: Keep the files
+    needs: [request, extension]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: files-*
+          path: built-files
+          merge-multiple: true
+      - id: keep
+        name: Put the files into a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha }}
+          FILES: built-files
+        run: |
+          cat > publish.mjs <<'SCRIPT'
+          import { createHash } from 'node:crypto';
+          import { createReadStream, openAsBlob, readdirSync, statSync, writeFileSync } from 'node:fs';
+          import { join, sep } from 'node:path';
+
+          const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT } = process.env;
+          const { GH_TOKEN, VERSION, BUILD_NUMBER, SHA, FILES } = process.env;
+
+          async function github(url, init = {}) {
+            const response = await fetch(url, {
+              ...init,
+              headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + GH_TOKEN, ...init.headers },
+            });
+            const text = await response.text();
+            if (!response.ok) throw new Error('GitHub answered ' + response.status + ': ' + text.slice(0, 300));
+            return text === '' ? undefined : JSON.parse(text);
+          }
+
+          async function sha256(file) {
+            const hash = createHash('sha256');
+            for await (const chunk of createReadStream(file)) hash.update(chunk);
+            return hash.digest('hex');
+          }
+
+          const files = readdirSync(FILES, { recursive: true })
+            .map((path) => join(FILES, path))
+            .filter((path) => statSync(path).isFile())
+            .sort();
+          if (files.length === 0) throw new Error('The build left no files.');
+
+          const releases = GITHUB_API_URL + '/repos/' + GITHUB_REPOSITORY + '/releases';
+          const release = await github(releases, {
+            method: 'POST',
+            body: JSON.stringify({
+              tag_name: 'eywaria-build-' + GITHUB_RUN_ID + '-' + GITHUB_RUN_ATTEMPT,
+              target_commitish: SHA,
+              name: VERSION + ' (build ' + BUILD_NUMBER + ')',
+              body: 'Files built by Eywaria from ' + SHA + '. Keep this as a draft: its files are read from here.',
+              draft: true,
+            }),
+          });
+
+          async function upload(name, body) {
+            const address = release.upload_url.replace(/\{.*\}$/, '') + '?name=' + encodeURIComponent(name);
+            const asset = await github(address, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/octet-stream' },
+              body,
+            });
+            return asset.id;
+          }
+
+          try {
+            const listed = [];
+            for (const file of files) {
+              const [platform, format, name] = file.split(sep).slice(-3);
+              listed.push({
+                name,
+                platform,
+                format,
+                sizeBytes: statSync(file).size,
+                sha256: await sha256(file),
+                ...(platform === 'android' || platform === 'ios' ? { ordinal: Number(BUILD_NUMBER) } : {}),
+                asset: await upload(name, await openAsBlob(file)),
+              });
+              console.log('Kept ' + name);
+            }
+            const manifest = JSON.stringify({ version: VERSION, sha: SHA, files: listed }, null, 2);
+            const id = await upload('eywaria-manifest.json', manifest);
+            writeFileSync('eywaria-manifest.json', manifest);
+            writeFileSync(process.env.GITHUB_OUTPUT, 'manifest=' + id + '\n', { flag: 'a' });
+          } catch (error) {
+            // Half a release would look like a whole one.
+            await github(releases + '/' + release.id, { method: 'DELETE' });
+            throw error;
+          }
+          SCRIPT
+          node publish.mjs
+      # Its name is how this system finds the list: a run's outputs cannot be read from outside.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: eywaria-output manifest=${{ steps.keep.outputs.manifest }}
+          path: eywaria-manifest.json
+          if-no-files-found: error
+          retention-days: 90
