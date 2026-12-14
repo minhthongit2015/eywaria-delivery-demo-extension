@@ -1,0 +1,7 @@
+{
+  "manifest_version": 3,
+  "name": "Eywaria delivery demo",
+  "version": "1.0.0",
+  "description": "Shows a greeting in its popup. Used to prove a build reaches a download.",
+  "action": { "default_popup": "popup.html" }
+}
