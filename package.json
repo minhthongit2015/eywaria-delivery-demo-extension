@@ -1,0 +1,8 @@
+{
+  "name": "eywaria-delivery-demo-extension",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A tiny browser extension Eywaria's delivery engine builds on GitHub Actions and offers as a download.",
+  "type": "module",
+  "scripts": { "build": "node build.mjs" }
+}
