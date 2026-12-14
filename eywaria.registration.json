@@ -3,7 +3,7 @@
     {
       "id": "delivery-demo-extension",
       "name": "Delivery demo extension",
-      "kind": "platform-application",
+      "kind": "browser-extension",
       "path": ".",
       "build": { "command": "npm run build", "output": "dist" }
     }
