@@ -1,0 +1,11 @@
+{
+  "apps": [
+    {
+      "id": "delivery-demo-extension",
+      "name": "Delivery demo extension",
+      "kind": "platform-application",
+      "path": ".",
+      "build": { "command": "npm run build", "output": "dist" }
+    }
+  ]
+}
